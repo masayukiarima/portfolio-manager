@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import sqlite3
+import zlib
 from datetime import datetime
 from pathlib import Path
 
@@ -10,6 +11,7 @@ from portfolio.models import Balance, Fund, Holding, Order
 DEFAULT_DB = Path("portfolio.db")
 NO_ORDERS_SOURCE = "(注文照会の保存なし)"   # raw_imports.source_file。原本なしで注文0件とした日の目印
 NO_HOLDINGS_KIND = "no-holdings"   # raw_imports.kind の一部。保有0件の画面を取り込んだ日の目印
+SCHEMA_VERSION = 1   # PRAGMA user_version。1: raw_imports.content を zlib 圧縮
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS holdings (
@@ -233,6 +235,38 @@ _BALANCE_COLS = [
 ]
 
 
+def pack_raw(content: bytes) -> bytes:
+    """原本 HTML を raw_imports.content に入れる形（zlib 圧縮）にする。HTML は 1/8 ほどになる。"""
+    return zlib.compress(content, 9)
+
+
+def unpack_raw(stored: bytes) -> bytes:
+    """raw_imports.content を元の HTML に戻す。"""
+    return zlib.decompress(stored)
+
+
+def _compress_raw_imports(conn: sqlite3.Connection) -> None:
+    """無圧縮で入っている原本を圧縮し直す（user_version 0 → 1、一度だけ）。
+
+    DB のほとんどを原本が占め、無圧縮だと毎日数MBずつ増えるため。sha256 は圧縮前の内容のまま。
+    途中で止まってもやり直せるよう、すでに圧縮済みの行（展開した内容が sha256 と合う）は飛ばす。
+    """
+    changed = 0
+    with conn:
+        for (rid,) in conn.execute("SELECT id FROM raw_imports").fetchall():
+            content, digest = conn.execute("SELECT content, sha256 FROM raw_imports WHERE id = ?", (rid,)).fetchone()
+            try:
+                if hashlib.sha256(zlib.decompress(content)).hexdigest() == digest:
+                    continue
+            except zlib.error:
+                pass
+            conn.execute("UPDATE raw_imports SET content = ? WHERE id = ?", (pack_raw(content), rid))
+            changed += 1
+        conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+    if changed:
+        conn.execute("VACUUM")  # 空いた領域をファイルから実際に返す
+
+
 def connect(path: Path = DEFAULT_DB) -> sqlite3.Connection:
     conn = sqlite3.connect(path)
     conn.row_factory = sqlite3.Row
@@ -242,6 +276,8 @@ def connect(path: Path = DEFAULT_DB) -> sqlite3.Connection:
         if col not in cols:
             conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {ddl}")
     conn.commit()
+    if conn.execute("PRAGMA user_version").fetchone()[0] < SCHEMA_VERSION:
+        _compress_raw_imports(conn)
     return conn
 
 
@@ -348,6 +384,7 @@ def record_raw_import(conn: sqlite3.Connection, *, snapshot_date: str, broker: s
                       kind: str = "holdings") -> bool:
     """取込元HTMLを原本として保存する。同一内容 (sha256) は二重登録しない。新規登録なら True。
 
+    content は圧縮して入れる（取り出すときは unpack_raw）。sha256 は圧縮前の内容のハッシュ。
     同一内容の再取込でも kind だけは今回の解析結果に合わせる（解析が変わって同じ画面の読み方が
     変わったとき、例えば保有0件の目印 no-holdings を、取込済みの画面にも付けられるように）。
     """
@@ -358,7 +395,7 @@ def record_raw_import(conn: sqlite3.Connection, *, snapshot_date: str, broker: s
             "(snapshot_date, broker, source_file, sha256, row_count, imported_at, content, kind) "
             "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             (snapshot_date, broker, source_file, digest, row_count,
-             datetime.now().isoformat(timespec="seconds"), content, kind),
+             datetime.now().isoformat(timespec="seconds"), pack_raw(content), kind),
         )
         if cur.rowcount == 0:
             conn.execute("UPDATE raw_imports SET kind = ? WHERE sha256 = ? AND kind != ?", (kind, digest, kind))

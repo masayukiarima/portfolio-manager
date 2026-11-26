@@ -295,7 +295,9 @@ sqlite3 -header -column portfolio.db "SELECT * FROM latest_orders"   # ワンラ
 ### その他
 
 - `cash_flows` … まとまった入出金（`snapshot_date` + `label` で一意、出金は負値）。修正ディーツ利回りの計算に使う
-- `raw_imports` … 取り込んだ HTML 原本（sha256 で重複排除、`kind` = holdings/orders/funds/balances）。パーサ修正後に再処理するための保険
+- `raw_imports` … 取り込んだ HTML 原本（sha256 で重複排除、`kind` = holdings/orders/funds/balances）。パーサ修正後に再処理するための保険。
+  DB のほとんどを占めるので `content` は zlib で圧縮して持つ（HTML は約 1/8 になる。`sha256` は圧縮前の内容）。
+  取り出すには `portfolio.db.unpack_raw(content)`。無圧縮で入っている古い DB は、最初に開いたときに一度だけ圧縮し直す
 - `latest_holdings` / `latest_orders` / `latest_funds` / `latest_balances` ビュー … 証券会社ごとの最新日付の行だけを返す。
   `latest_orders` だけは「注文0件」を扱うため、`raw_imports` に残る注文画面の取込日より古い行を除く
   （全部約定・取消した日は行が1件も入らないので、それだけだと前回の注文が最新のまま残ってしまう）。
