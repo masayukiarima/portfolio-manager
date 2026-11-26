@@ -151,6 +151,8 @@ class ParseResult:
     orders: list[Order] = field(default_factory=list)
     funds: list[Fund] = field(default_factory=list)
     balances: list[Balance] = field(default_factory=list)   # kind に関わらず付随して取れた残高
+    # 保有が0件だと画面で確かめられた（読み落としではない）。全部売った日を「保有なし」として残すのに使う
+    no_holdings: bool = False
 
     @property
     def records(self) -> list:

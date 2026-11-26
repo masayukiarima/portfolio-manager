@@ -126,6 +126,15 @@ def _latest_per_key(conn: sqlite3.Connection, table: str, key_col: str, upto: st
     ).fetchall()
 
 
+def _latest_holdings(conn: sqlite3.Connection, upto: str) -> list:
+    """upto 時点の保有。保有0件の画面を取り込んだ日より古い行は、その後全部売った保有なので外す。"""
+    emptied = {r["broker"]: r["d"] for r in conn.execute(
+        "SELECT broker, MAX(snapshot_date) d FROM raw_imports "
+        "WHERE kind LIKE '%no-holdings%' AND snapshot_date <= ? GROUP BY broker", (upto,))}
+    return [r for r in _latest_per_key(conn, "holdings", "broker, asset_class", upto)
+            if r["snapshot_date"] > emptied.get(r["broker"], "")]
+
+
 def _cost_jpy(row) -> float | None:
     """取得額（円）。画面に取得額が無い証券会社（楽天）は 評価額 − 損益 で補う。"""
     if row["acquisition_amount_jpy"] is not None:
@@ -191,7 +200,7 @@ def snapshot_at(conn: sqlite3.Connection, upto: str, overrides: dict[str, str]) 
     """upto 以前で各ソースが持つ最新の行を集めて、その日付時点の断面を返す。"""
     return _build_snapshot(
         upto,
-        _latest_per_key(conn, "holdings", "broker, asset_class", upto),
+        _latest_holdings(conn, upto),
         _latest_per_key(conn, "funds", "broker", upto),
         _latest_per_key(conn, "balances", "broker", upto),
         _latest_per_key(conn, "manual_assets", "name", upto),
@@ -219,7 +228,7 @@ def analyze(conn: sqlite3.Connection) -> Analysis:
     if not dates:
         raise ValueError("データがありません。先に portfolio import を実行してください")
     as_of = dates[-1]
-    hold = _latest_per_key(conn, "holdings", "broker, asset_class", as_of)
+    hold = _latest_holdings(conn, as_of)
     funds = _latest_per_key(conn, "funds", "broker", as_of)
     bals_all = _latest_per_key(conn, "balances", "broker", as_of)
     bals = [r for r in bals_all if r["is_cash"] and not r["is_total"]]

@@ -110,3 +110,60 @@ def test_unknown_file_raises(tmp_path):
     f.write_text("<html><body>hello</body></html>", encoding="utf-8")
     with pytest.raises(ValueError):
         parse_path(f)
+
+
+def _rakuten_page(holdings_total: str) -> bytes:
+    """明細の無い楽天「保有商品一覧」。全部売った日は残高テーブルだけが出る。"""
+    return (
+        "<title>保有商品一覧 | 楽天証券[PC]</title><div id='table_possess_data'></div>"
+        "<table class='balance-tbl'>"
+        "<tr><td>資産合計</td><td>1,308,201 円</td><td>-101,741 円 -530,208 円 0 円</td></tr>"
+        f"<tr><td>保有商品の評価額合計</td><td>{holdings_total} 円</td><td>-1,386,461 円 -1,513,834 円 0 円</td></tr>"
+        "<tr><td>外貨預り金</td><td>1,308,201 円</td><td>+1,284,720 円 +983,626 円 -</td></tr>"
+        "</table>"
+    ).encode("euc_jp")
+
+
+def test_rakuten_page_without_holdings():
+    # 保有商品の評価額合計が 0 円なら、明細が無いのは読み落としではなく保有なし
+    res = rakuten.parse(decode_html(_rakuten_page("0")))
+    assert (res.holdings, res.warnings, res.no_holdings) == ([], [], True)
+    # 評価額があるのに明細が読めないのは読み落とし。保有なしとはせず警告する
+    res = rakuten.parse(decode_html(_rakuten_page("1,386,461")))
+    assert res.no_holdings is False and res.warnings == ["楽天: 明細行が1件も見つかりませんでした"]
+    # 明細のある画面は保有なしにならない
+    assert rakuten.parse(decode_html((FIX / "rakuten_possess_all.html").read_bytes())).no_holdings is False
+
+
+def test_import_of_page_without_holdings_drops_sold_holdings(tmp_path, capsys):
+    from portfolio.analysis import snapshot_at
+    from portfolio.cli import main
+
+    db = str(tmp_path / "t.db")
+    assert main(["import", "--db", db, str(FIX / "rakuten_possess_all.html"), "--date", "2026-08-28"]) == 0
+    conn = dbmod.connect(Path(db))
+    held = conn.execute("SELECT COUNT(*) FROM latest_holdings WHERE broker = 'rakuten'").fetchone()[0]
+    assert held > 0
+    before = snapshot_at(conn, "2026-08-28", {}).by_class.get("米国株式", 0)
+    assert before > 0
+
+    # 翌日に全部売った画面を取り込むと、前日の保有は最新から外れる（推移でも引き継がない）
+    sold = tmp_path / "h.html"
+    sold.write_bytes(_rakuten_page("0"))
+    # 保有0件を読めなかった頃に取り込み済み（kind が balances だけ）の同じ画面でも、取り込み直せば目印が付く
+    dbmod.record_raw_import(conn, snapshot_date="2026-08-29", broker="rakuten", source_file="h.html",
+                            content=sold.read_bytes(), row_count=3, kind="balances")
+    capsys.readouterr()
+    assert main(["import", "--db", db, str(sold), "--date", "2026-08-29"]) == 0
+    captured = capsys.readouterr()
+    assert "rakuten 2026-08-29 holdings 0件, balances 3件 取込 (同一内容の再取込)" in captured.out
+    assert "明細行" not in captured.err
+    assert conn.execute("SELECT kind FROM raw_imports WHERE source_file = 'h.html'").fetchone()[0] \
+        == "no-holdings+balances"
+    assert conn.execute("SELECT * FROM latest_holdings").fetchall() == []
+    assert snapshot_at(conn, "2026-08-29", {}).by_class.get("米国株式", 0) == 0
+    assert snapshot_at(conn, "2026-08-28", {}).by_class.get("米国株式", 0) == before   # 過去の断面はそのまま
+
+    # また買えば、その日の保有が最新になる
+    assert main(["import", "--db", db, str(FIX / "rakuten_possess_all.html"), "--date", "2026-08-30"]) == 0
+    assert conn.execute("SELECT COUNT(*) FROM latest_holdings").fetchone()[0] == held

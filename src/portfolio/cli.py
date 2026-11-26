@@ -139,8 +139,12 @@ def cmd_import(args: argparse.Namespace) -> int:
             # 1ページに複数種別が載ることがある（楽天: holdings+balances、SBI保有証券一覧: holdings+funds）
             parts = [(k, v) for k, v in (("holdings", result.holdings), ("orders", result.orders),
                                          ("funds", result.funds), ("balances", result.balances)) if v]
-            label = f"{result.broker} {snap} " + (", ".join(f"{k} {len(v)}件" for k, v in parts)
-                                                  or f"{result.kind} 0件")
+            kinds = [k for k, _ in parts]
+            if result.no_holdings:   # 全部売った日。0件を目印に残し、前日までの保有を最新から外す
+                kinds.insert(0, dbmod.NO_HOLDINGS_KIND)
+            label = f"{result.broker} {snap} " + (
+                ", ".join(["holdings 0件"] * result.no_holdings + [f"{k} {len(v)}件" for k, v in parts])
+                or f"{result.kind} 0件")
             notes = [] if override else timing_notes(mtime, result, date.today())
             if args.dry_run:
                 _print_records(result)
@@ -155,7 +159,7 @@ def cmd_import(args: argparse.Namespace) -> int:
             new_raw = dbmod.record_raw_import(
                 conn, snapshot_date=snap.isoformat(), broker=result.broker,
                 source_file=path.name, content=raw, row_count=n,
-                kind="+".join(k for k, _ in parts) or result.kind,
+                kind="+".join(kinds) or result.kind,
             )
             again = "" if new_raw else " (同一内容の再取込)"
             print(f"[ok] {path.name}: {label} 取込{again}")

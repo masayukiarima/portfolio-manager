@@ -43,10 +43,14 @@ def parse(html: str, year_hint: int | None = None) -> ParseResult:
             h.snapshot_date = snapshot_date or date.today()
             holdings.append(h)
 
-    if rows == 0:
-        warnings.append("楽天: 明細行が1件も見つかりませんでした")
     balances = parse_balances(soup, snapshot_date or date.today())
-    return ParseResult("rakuten", snapshot_date, holdings, warnings, balances=balances)
+    # 全部売ると明細が出なくなる。残高の「保有商品の評価額合計」が 0 円なら読み落としではなく保有なし
+    no_holdings = rows == 0 and any(
+        b.category == "保有商品合計" and b.market_value_jpy == 0 for b in balances)
+    if rows == 0 and not no_holdings:
+        warnings.append("楽天: 明細行が1件も見つかりませんでした")
+    return ParseResult("rakuten", snapshot_date, holdings, warnings, balances=balances,
+                       no_holdings=no_holdings)
 
 
 # 画面表記 → (正規化区分, 現金同等物か, 合計行か)

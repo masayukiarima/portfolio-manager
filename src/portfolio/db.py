@@ -9,6 +9,7 @@ from portfolio.models import Balance, Fund, Holding, Order
 
 DEFAULT_DB = Path("portfolio.db")
 NO_ORDERS_SOURCE = "(注文照会の保存なし)"   # raw_imports.source_file。原本なしで注文0件とした日の目印
+NO_HOLDINGS_KIND = "no-holdings"   # raw_imports.kind の一部。保有0件の画面を取り込んだ日の目印
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS holdings (
@@ -165,10 +166,16 @@ CREATE TABLE IF NOT EXISTS raw_imports (
     kind          TEXT NOT NULL DEFAULT 'holdings'
 );
 
-CREATE VIEW IF NOT EXISTS latest_holdings AS
+-- 全部売って保有0件になった日は holdings に行が入らないので、raw_imports に残る
+-- 「保有0件の画面を取り込んだ日」(kind に no-holdings) より古い行は最新から外す。
+DROP VIEW IF EXISTS latest_holdings;
+CREATE VIEW latest_holdings AS
 SELECT h.* FROM holdings h
 JOIN (SELECT broker, MAX(snapshot_date) AS d FROM holdings GROUP BY broker) m
-  ON h.broker = m.broker AND h.snapshot_date = m.d;
+  ON h.broker = m.broker AND h.snapshot_date = m.d
+LEFT JOIN (SELECT broker, MAX(snapshot_date) AS c FROM raw_imports
+           WHERE kind LIKE '%no-holdings%' GROUP BY broker) r ON h.broker = r.broker
+WHERE r.c IS NULL OR h.snapshot_date > r.c;
 
 -- 注文は「0件」も意味を持つ（全部約定・取消した）。行が0件だと前回の日付が最新のまま残るので、
 -- raw_imports に残る「その証券会社の注文画面を取り込んだ日」より古い行は最新から外す。
@@ -339,7 +346,11 @@ def symbol_classes(conn: sqlite3.Connection) -> dict[str, str]:
 def record_raw_import(conn: sqlite3.Connection, *, snapshot_date: str, broker: str,
                       source_file: str, content: bytes, row_count: int,
                       kind: str = "holdings") -> bool:
-    """取込元HTMLを原本として保存する。同一内容 (sha256) は二重登録しない。新規登録なら True。"""
+    """取込元HTMLを原本として保存する。同一内容 (sha256) は二重登録しない。新規登録なら True。
+
+    同一内容の再取込でも kind だけは今回の解析結果に合わせる（解析が変わって同じ画面の読み方が
+    変わったとき、例えば保有0件の目印 no-holdings を、取込済みの画面にも付けられるように）。
+    """
     digest = hashlib.sha256(content).hexdigest()
     with conn:
         cur = conn.execute(
@@ -349,6 +360,8 @@ def record_raw_import(conn: sqlite3.Connection, *, snapshot_date: str, broker: s
             (snapshot_date, broker, source_file, digest, row_count,
              datetime.now().isoformat(timespec="seconds"), content, kind),
         )
+        if cur.rowcount == 0:
+            conn.execute("UPDATE raw_imports SET kind = ? WHERE sha256 = ? AND kind != ?", (kind, digest, kind))
     return cur.rowcount == 1
 
 
