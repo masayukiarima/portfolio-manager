@@ -16,9 +16,9 @@
 from __future__ import annotations
 
 import os
+import re
 import time
 from dataclasses import dataclass, field
-from datetime import date
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
@@ -40,6 +40,10 @@ class PageSpec:
     subdir: str              # imports/ 配下の保存先
     note: str = ""           # README・--help 向けの説明
     expand_buttons: tuple[str, ...] = field(default_factory=tuple)  # 保存前に押す展開ボタンの表示名
+    # 日付ボタンで表示が切り替わる画面用。day_buttons（CSS セレクタ）のうち表示名が YYYY/MM/DD のボタンを
+    # 1つずつ押し、押すたびに届く明細の応答（URL に day_response を含む）を待って、日付ごとに保存する
+    day_buttons: str = ""
+    day_response: str = ""
 
 
 # 取込順に並べる。SBI の投信は「保有証券一覧」と「保有ファンド」の両方に載るので、
@@ -74,14 +78,25 @@ PAGES: dict[str, PageSpec] = {
     "sbi-orders": PageSpec(
         key="sbi-orders", broker="sbi",
         url="https://member.c.sbisec.co.jp/foreign/refer/us/stock",
-        ready=("国内注文日時", "注文はありません", "該当する注文"), subdir="orders",
-        note="外国株式 > 注文照会（米国株）",
+        # 注文が0件のときは見出し行が出ず「注文履歴は見つかりませんでした」になる（実画面で確認済み）
+        ready=("国内注文日時", "注文履歴は見つかりませんでした", "注文はありません", "該当する注文"),
+        subdir="orders",
+        note="外国株式 > 注文照会（米国株。現地営業日のボタン2つを両方保存）",
+        # 既定の表示は現在の現地約定日だけ。前夜に約定した注文は前の現地営業日のボタンを押さないと出ない
+        day_buttons="#refer-stock button", day_response="/foreign/api/refer/us/stock",
     ),
 }
 
+_DAY_RE = re.compile(r"\d{4}/\d{2}/\d{2}")
 
-def out_path(spec: PageSpec, base: Path, day: date) -> Path:
-    return base / spec.subdir / f"{day:%Y%m%d}-{spec.key}.html"
+
+def out_path(spec: PageSpec, base: Path, view: str = "") -> Path:
+    """保存先。日付を入れない固定名にして、取得のたびに上書きする（日付入りだと毎日ファイルが増え、
+    古い分まで取込のたびに読み直される）。取り込んだ原本は DB の raw_imports に残る。
+
+    view は日付ボタンで切り替えた表示の番号（画面の並び順で 1 から）。切り替えの無い画面では空。
+    """
+    return base / spec.subdir / f"{spec.key}{'-' + view if view else ''}.html"
 
 
 def _body_text(page) -> str:
@@ -159,7 +174,28 @@ def _click_expand_buttons(page, labels: tuple[str, ...]) -> None:
             print(f"   「{label}」のクリックに失敗（{type(e).__name__}）。そのまま保存します", flush=True)
 
 
-def _capture(page, spec: PageSpec) -> str:
+def _html(page, spec: PageSpec) -> str:
+    # utf-8 で書き出すので、元ページの charset 宣言より先に utf-8 を宣言して decode_html に判定させる
+    return f'<!-- saved by portfolio fetch from {spec.url} --><meta charset="utf-8">\n' + page.content()
+
+
+def _select_day(page, spec: PageSpec, label: str) -> None:
+    """日付ボタンを押し、その日の明細が届いて描画されるまで待つ。
+
+    ボタンの選択表示（active）は押した瞬間に切り替わるが、明細は応答が届くまで前の日のまま残る。
+    選択表示を目印にすると別の日の明細を保存してしまうので、明細の応答を待つ。
+    """
+    btn = page.locator(spec.day_buttons).filter(has_text=label).first
+    if "active" in (btn.get_attribute("class") or "").split():
+        return  # すでにその日を表示している（開いた直後の既定の日）
+    with page.expect_response(lambda r: spec.day_response in r.url, timeout=READY_WAIT_SEC * 1000):
+        btn.click()
+    time.sleep(1)  # 応答が届いてから描画されるまで少し待つ
+    _wait_for_any(page, spec.ready, READY_WAIT_SEC, f"{spec.key} {label} の描画（{' / '.join(spec.ready)}）")
+
+
+def _capture(page, spec: PageSpec) -> list[tuple[str, str]]:
+    """画面を開いて (表示の番号, HTML) を返す。日付ボタンの無い画面は番号が空の1件。"""
     _goto(page, spec.url)
     if not _has_any(page, spec.ready):
         if not _has_any(page, (LOGGED_IN_MARKER,)):
@@ -168,19 +204,28 @@ def _capture(page, spec: PageSpec) -> str:
         _wait_for_any(page, spec.ready, READY_WAIT_SEC, f"{spec.key} の描画（{' / '.join(spec.ready)}）")
     time.sleep(1)  # 目印が出た直後にまだ明細を描画中のことがあるので少し待つ
     _click_expand_buttons(page, spec.expand_buttons)
-    # utf-8 で書き出すので、元ページの charset 宣言より先に utf-8 を宣言して decode_html に判定させる
-    return f'<!-- saved by portfolio fetch from {spec.url} --><meta charset="utf-8">\n' + page.content()
+    if not spec.day_buttons:
+        return [("", _html(page, spec))]
+    days = [t.strip() for t in page.locator(spec.day_buttons).all_inner_texts() if _DAY_RE.fullmatch(t.strip())]
+    if not days:
+        print("   [warn] 日付ボタンが見つかりません。表示中の日だけ保存します", flush=True)
+        return [("", _html(page, spec))]
+    views = []
+    # 画面の並び（古い日 → 現在の日）で保存し、同じ注文は新しい日の内容で上書きさせる
+    for i, label in enumerate(days, 1):
+        _select_day(page, spec, label)
+        views.append((str(i), _html(page, spec)))
+    return views
 
 
 def fetch(keys: list[str] | None = None, *, profile: Path | None = None,
-          out_dir: Path | None = None, day: date | None = None) -> tuple[list[Path], list[str]]:
+          out_dir: Path | None = None) -> tuple[list[Path], list[str]]:
     """指定した画面を開いて HTML を保存する。(保存したファイル, 失敗した画面キー) を返す。"""
     from playwright.sync_api import sync_playwright
 
     profile = profile or DEFAULT_PROFILE
     out_dir = out_dir or DEFAULT_IMPORT_DIR
     specs = [PAGES[k] for k in (keys or list(PAGES))]
-    day = day or date.today()
     saved: list[Path] = []
     failed: list[str] = []
     with sync_playwright() as pw:
@@ -188,16 +233,17 @@ def fetch(keys: list[str] | None = None, *, profile: Path | None = None,
         for spec in specs:
             print(f"[{spec.key}] {spec.url}", flush=True)
             try:
-                html = _capture(page, spec)
+                views = _capture(page, spec)
             except Exception as e:  # noqa: BLE001 - 1画面の失敗で他の画面を諦めない
                 print(f"   [warn] {spec.key}: {e}", flush=True)
                 failed.append(spec.key)
                 continue
-            path = out_path(spec, out_dir, day)
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(html, encoding="utf-8")
-            shown = path.relative_to(REPO) if path.is_relative_to(REPO) else path
-            print(f"   保存: {shown} ({len(html):,} 文字)", flush=True)
-            saved.append(path)
+            for view, html in views:
+                path = out_path(spec, out_dir, view)
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(html, encoding="utf-8")
+                shown = path.relative_to(REPO) if path.is_relative_to(REPO) else path
+                print(f"   保存: {shown} ({len(html):,} 文字)", flush=True)
+                saved.append(path)
         ctx.close()
     return saved, failed
