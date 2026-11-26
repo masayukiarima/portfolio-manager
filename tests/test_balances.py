@@ -14,6 +14,26 @@ def test_detect_sbi_assets_page():
     assert detect(decode_html((FIX / "sbi_funds.html").read_bytes())) == ("sbi", "funds")
 
 
+
+def _row(*cells: str) -> str:
+    return '<li class="py-x-1 table-row">' + "".join(f'<div class="table-item">{c}</div>' for c in cells) + "</li>"
+
+
+def test_sbi_assets_parse_layout_without_toggle_cell():
+    """2026-11-15 ごろから、商品名の後ろの開閉ボタンだけのセルが無くなった（6 → 5 セル）。どちらも読む。"""
+    html = ('<html><body class="sbisec">My資産 資産構成比率 更新 2026/11/26 22:52<ul>'
+            + _row("米国株式", "18,283,026円", "+5,373,777円 +41.63%", "-28,703円 -0.16%", "-2,810,185円 -13.32%")
+            + _row("スィープ専用銀行口座", "1,237,992円", "-- --", "0円 0.00%", "-29,098円 -2.29%")
+            + _row("合計", "29,403,013円", "+8,138,243円 +38.27%", "-23,117円 -0.07%", "-3,777,909円 -11.38%")
+            + "</ul></body></html>")
+    res = sbi_assets.parse(html)
+    assert res.warnings == [] and res.snapshot_date == date(2026, 11, 26)
+    by = {b.category: b for b in res.balances}
+    us = by["米国株式"]
+    assert (us.market_value_jpy, us.unrealized_pnl_jpy, us.day_change_jpy, us.month_change_pct) == (18283026, 5373777, -28703, -13.32)
+    assert (by["銀行口座"].market_value_jpy, by["銀行口座"].unrealized_pnl_jpy) == (1237992, None)
+    assert by["合計"].is_total is True
+
 def test_sbi_assets_parse():
     res = sbi_assets.parse(decode_html((FIX / "sbi_my_assets.html").read_bytes()))
     assert res.kind == "balances" and res.warnings == []

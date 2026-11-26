@@ -1,7 +1,8 @@
 """SBI証券 新サイト「My資産 > 資産残高」の保存HTMLを解析する。
 
-「詳細を表示する」配下の商品別テーブルが li.table-row（div.table-item ×6）:
-  [0] 商品名  [1] (空)  [2] 評価額  [3] '評価損益 評価損益率'  [4] '前日比 率'  [5] '前月比 率'
+「詳細を表示する」配下の商品別テーブルが li.table-row（div.table-item ×5）:
+  [0] 商品名  [1] 評価額  [2] '評価損益 評価損益率'  [3] '前日比 率'  [4] '前月比 率'
+2026-11-14 までの画面は商品名の後ろに開閉ボタンだけの空のセルがあった（×6）。空のセルを除いて読むので両方読める。
 行: 国内株式(現物) / 米国株式 / 投資信託 / 外貨建MMF / 預り金(米ドル) / スィープ専用銀行口座 / 合計
 日時は '2026/8/30 01:29' の形式で本文に出る。
 """
@@ -49,19 +50,20 @@ def parse(html: str) -> ParseResult:
 
     for li in soup.select("li.table-row"):
         cells = [c.get_text(" ", strip=True) for c in li.select("div.table-item")]
-        if len(cells) < 6 or not cells[0]:
+        cells = [c for c in cells if c]   # 旧画面の開閉ボタンのセル（空）を除く
+        if len(cells) < 5:
             continue
         label = cells[0]
         cat, is_cash = CATEGORY_MAP.get(label, (label, False))
-        pnl = all_floats(cells[3])
-        day = all_floats(cells[4])
-        month = all_floats(cells[5])
+        pnl = all_floats(cells[2])
+        day = all_floats(cells[3])
+        month = all_floats(cells[4])
         balances.append(Balance(
             snapshot_date=snap,
             broker="sbi",
             category=cat,
             label=label,
-            market_value_jpy=to_float(cells[2]),
+            market_value_jpy=to_float(cells[1]),
             unrealized_pnl_jpy=pnl[0] if pnl else None,
             unrealized_pnl_pct=pnl[1] if len(pnl) > 1 else None,
             day_change_jpy=day[0] if day else None,
