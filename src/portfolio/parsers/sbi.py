@@ -19,6 +19,7 @@ from portfolio.parsers._num import currency_of, to_float
 
 _SECTION_RE = re.compile(r"^(?P<kind>株式|外貨建MMF|預り金)(?:\((?P<account>[^)]+)\))?$")
 _DATE_RE = re.compile(r"日本時間[：:]\s*(\d{4})/(\d{2})/(\d{2})")
+_COVERS = ("holdings:米国株式", "holdings:外国株式", "holdings:外貨建MMF", "holdings:現金")
 
 
 def matches(html: str) -> bool:
@@ -63,7 +64,9 @@ def parse(html: str) -> ParseResult:
 
     if not holdings:
         warnings.append("SBI: 明細行が1件も見つかりませんでした")
-    return ParseResult("sbi", snapshot_date, holdings, warnings)
+    # 外国株式の保有銘柄ページは、株式（特定・NISA）・外貨建MMF・預り金を全部載せる
+    covers = () if warnings else _COVERS
+    return ParseResult("sbi", snapshot_date, holdings, warnings, covers=covers)
 
 
 def _snapshot_date(soup: BeautifulSoup) -> date | None:

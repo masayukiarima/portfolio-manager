@@ -55,7 +55,8 @@ def parse(html: str) -> ParseResult:
 
     if not funds:
         warnings.append("SBI投信: 明細行が見つかりませんでした")
-    return ParseResult("sbi", None, warnings=warnings, kind="funds", funds=funds)
+    return ParseResult("sbi", None, warnings=warnings, kind="funds", funds=funds,
+                       covers=() if warnings else ("funds",))
 
 
 def _normalize_account(text: str) -> str:

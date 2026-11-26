@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import sqlite3
+import sys
 import zlib
 from datetime import datetime
 from pathlib import Path
@@ -10,8 +11,7 @@ from portfolio.models import Balance, Fund, Holding, Order
 
 DEFAULT_DB = Path("portfolio.db")
 NO_ORDERS_SOURCE = "(注文照会の保存なし)"   # raw_imports.source_file。原本なしで注文0件とした日の目印
-NO_HOLDINGS_KIND = "no-holdings"   # raw_imports.kind の一部。保有0件の画面を取り込んだ日の目印
-SCHEMA_VERSION = 1   # PRAGMA user_version。1: raw_imports.content を zlib 圧縮
+SCHEMA_VERSION = 2   # PRAGMA user_version。1: raw_imports.content を zlib 圧縮 / 2: raw_imports.covers を埋める
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS holdings (
@@ -165,23 +165,28 @@ CREATE TABLE IF NOT EXISTS raw_imports (
     row_count     INTEGER NOT NULL,
     imported_at   TEXT NOT NULL,
     content       BLOB NOT NULL,
-    kind          TEXT NOT NULL DEFAULT 'holdings'
+    kind          TEXT NOT NULL DEFAULT 'holdings',
+    -- その画面が全件を載せている範囲（ParseResult.covers をカンマ区切り）。空なら何も言えない画面
+    covers        TEXT NOT NULL DEFAULT ''
 );
+"""
 
--- 全部売って保有0件になった日は holdings に行が入らないので、raw_imports に残る
--- 「保有0件の画面を取り込んだ日」(kind に no-holdings) より古い行は最新から外す。
+# ビューは列の追加（_MIGRATIONS）の後に作る。定義を変えたときに作り直せるよう、毎回 DROP してから作る。
+VIEWS = """
+-- 全部売った銘柄は行が入らない。その資産クラスを全件載せた画面（raw_imports.covers）を、より新しい日に
+-- 取り込んでいれば、そこに載っていない古い行は売った後なので最新から外す（証券会社ごと全部売った日も同じ）。
 DROP VIEW IF EXISTS latest_holdings;
 CREATE VIEW latest_holdings AS
 SELECT h.* FROM holdings h
 JOIN (SELECT broker, MAX(snapshot_date) AS d FROM holdings GROUP BY broker) m
   ON h.broker = m.broker AND h.snapshot_date = m.d
-LEFT JOIN (SELECT broker, MAX(snapshot_date) AS c FROM raw_imports
-           WHERE kind LIKE '%no-holdings%' GROUP BY broker) r ON h.broker = r.broker
-WHERE r.c IS NULL OR h.snapshot_date > r.c;
+WHERE NOT EXISTS (
+  SELECT 1 FROM raw_imports r WHERE r.broker = h.broker AND r.snapshot_date > h.snapshot_date
+    AND (instr(',' || r.covers || ',', ',holdings,') > 0
+         OR instr(',' || r.covers || ',', ',holdings:' || h.asset_class || ',') > 0));
 
 -- 注文は「0件」も意味を持つ（全部約定・取消した）。行が0件だと前回の日付が最新のまま残るので、
 -- raw_imports に残る「その証券会社の注文画面を取り込んだ日」より古い行は最新から外す。
--- 定義を変えたときに作り直せるよう、毎回 DROP してから作る。
 DROP VIEW IF EXISTS latest_orders;
 CREATE VIEW latest_orders AS
 SELECT o.* FROM orders o
@@ -191,10 +196,15 @@ LEFT JOIN (SELECT broker, MAX(snapshot_date) AS c FROM raw_imports
            WHERE kind LIKE '%orders%' GROUP BY broker) r ON o.broker = r.broker
 WHERE r.c IS NULL OR o.snapshot_date >= r.c;
 
-CREATE VIEW IF NOT EXISTS latest_funds AS
+-- 投信を全部解約した日も、保有と同じく全件を載せた画面（covers に funds）より古い行を外す。
+DROP VIEW IF EXISTS latest_funds;
+CREATE VIEW latest_funds AS
 SELECT f.* FROM funds f
 JOIN (SELECT broker, MAX(snapshot_date) AS d FROM funds GROUP BY broker) m
-  ON f.broker = m.broker AND f.snapshot_date = m.d;
+  ON f.broker = m.broker AND f.snapshot_date = m.d
+WHERE NOT EXISTS (
+  SELECT 1 FROM raw_imports r WHERE r.broker = f.broker AND r.snapshot_date > f.snapshot_date
+    AND instr(',' || r.covers || ',', ',funds,') > 0);
 
 CREATE VIEW IF NOT EXISTS latest_balances AS
 SELECT b.* FROM balances b
@@ -205,6 +215,7 @@ JOIN (SELECT broker, MAX(snapshot_date) AS d FROM balances GROUP BY broker) m
 # 既存DBへの追加列（列名, 定義）。CREATE TABLE 側にも同じ列を入れておくこと。
 _MIGRATIONS = [
     ("raw_imports", "kind", "TEXT NOT NULL DEFAULT 'holdings'"),
+    ("raw_imports", "covers", "TEXT NOT NULL DEFAULT ''"),
 ]
 
 _HOLDING_COLS = [
@@ -246,7 +257,7 @@ def unpack_raw(stored: bytes) -> bytes:
 
 
 def _compress_raw_imports(conn: sqlite3.Connection) -> None:
-    """無圧縮で入っている原本を圧縮し直す（user_version 0 → 1、一度だけ）。
+    """無圧縮で入っている原本を圧縮し直す（user_version 1 未満のとき、一度だけ）。
 
     DB のほとんどを原本が占め、無圧縮だと毎日数MBずつ増えるため。sha256 は圧縮前の内容のまま。
     途中で止まってもやり直せるよう、すでに圧縮済みの行（展開した内容が sha256 と合う）は飛ばす。
@@ -262,7 +273,7 @@ def _compress_raw_imports(conn: sqlite3.Connection) -> None:
                 pass
             conn.execute("UPDATE raw_imports SET content = ? WHERE id = ?", (pack_raw(content), rid))
             changed += 1
-        conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+        conn.execute("PRAGMA user_version = 1")
     if changed:
         conn.execute("VACUUM")  # 空いた領域をファイルから実際に返す
 
@@ -275,10 +286,39 @@ def connect(path: Path = DEFAULT_DB) -> sqlite3.Connection:
         cols = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})")}
         if col not in cols:
             conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {ddl}")
+    conn.executescript(VIEWS)
     conn.commit()
-    if conn.execute("PRAGMA user_version").fetchone()[0] < SCHEMA_VERSION:
+    version = conn.execute("PRAGMA user_version").fetchone()[0]
+    if version < 1:
         _compress_raw_imports(conn)
+    if version < 2:
+        _fill_covers(conn)
     return conn
+
+
+def _fill_covers(conn: sqlite3.Connection) -> None:
+    """取込済みの原本を今のパーサで読み直して covers を埋める（user_version 2 未満のとき、一度だけ）。
+
+    covers が無いと、過去に全部売った資産クラスや投信が、推移で前回値として引き継がれたまま残るため。
+    読めない原本（注文照会の保存なしの目印など）は空のまま。途中で止まっても最初からやり直せばよい。
+    """
+    from portfolio.parsers import decode_html, parse_html
+
+    ids = [rid for (rid,) in conn.execute("SELECT id FROM raw_imports WHERE source_file != ?", (NO_ORDERS_SOURCE,))]
+    if ids:
+        print(f"取込済みの原本 {len(ids)} 件を読み直しています（初回のみ）…", file=sys.stderr, flush=True)
+    with conn:
+        for rid in ids:
+            (content,) = conn.execute("SELECT content FROM raw_imports WHERE id = ?", (rid,)).fetchone()
+            try:
+                covers = ",".join(parse_html(decode_html(unpack_raw(content))).covers)
+            except Exception:  # noqa: BLE001 - 今のパーサで読めない原本は何も言えない画面として扱う
+                continue
+            conn.execute("UPDATE raw_imports SET covers = ? WHERE id = ?", (covers, rid))
+        # 保有0件だけを扱っていた頃の目印（kind の no-holdings）は covers に置き換わった
+        conn.execute("UPDATE raw_imports SET kind = REPLACE(REPLACE(kind, 'no-holdings+', ''), "
+                     "'no-holdings', 'holdings') WHERE kind LIKE '%no-holdings%'")
+        conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
 
 
 def _upsert(conn: sqlite3.Connection, table: str, cols: list[str], conflict: str, rows: list[dict]) -> int:
@@ -381,24 +421,25 @@ def symbol_classes(conn: sqlite3.Connection) -> dict[str, str]:
 
 def record_raw_import(conn: sqlite3.Connection, *, snapshot_date: str, broker: str,
                       source_file: str, content: bytes, row_count: int,
-                      kind: str = "holdings") -> bool:
+                      kind: str = "holdings", covers: str = "") -> bool:
     """取込元HTMLを原本として保存する。同一内容 (sha256) は二重登録しない。新規登録なら True。
 
     content は圧縮して入れる（取り出すときは unpack_raw）。sha256 は圧縮前の内容のハッシュ。
-    同一内容の再取込でも kind だけは今回の解析結果に合わせる（解析が変わって同じ画面の読み方が
-    変わったとき、例えば保有0件の目印 no-holdings を、取込済みの画面にも付けられるように）。
+    covers はその画面が全件を載せている範囲（ParseResult.covers をカンマ区切り）。
+    同一内容の再取込でも kind と covers は今回の解析結果に合わせる（パーサを直して同じ画面の読み方が
+    変わったとき、取込済みの画面にも反映できるように）。
     """
     digest = hashlib.sha256(content).hexdigest()
     with conn:
         cur = conn.execute(
             "INSERT OR IGNORE INTO raw_imports "
-            "(snapshot_date, broker, source_file, sha256, row_count, imported_at, content, kind) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            "(snapshot_date, broker, source_file, sha256, row_count, imported_at, content, kind, covers) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (snapshot_date, broker, source_file, digest, row_count,
-             datetime.now().isoformat(timespec="seconds"), pack_raw(content), kind),
+             datetime.now().isoformat(timespec="seconds"), pack_raw(content), kind, covers),
         )
         if cur.rowcount == 0:
-            conn.execute("UPDATE raw_imports SET kind = ? WHERE sha256 = ? AND kind != ?", (kind, digest, kind))
+            conn.execute("UPDATE raw_imports SET kind = ?, covers = ? WHERE sha256 = ?", (kind, covers, digest))
     return cur.rowcount == 1
 
 

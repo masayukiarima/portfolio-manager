@@ -151,8 +151,10 @@ class ParseResult:
     orders: list[Order] = field(default_factory=list)
     funds: list[Fund] = field(default_factory=list)
     balances: list[Balance] = field(default_factory=list)   # kind に関わらず付随して取れた残高
-    # 保有が0件だと画面で確かめられた（読み落としではない）。全部売った日を「保有なし」として残すのに使う
-    no_holdings: bool = False
+    # この画面が全件を載せている範囲。"holdings"（全資産クラスの保有）/ "holdings:<資産クラス>" / "funds"。
+    # 範囲内で画面に載っていない銘柄は、前回の取込から今回までに全部売ったとみなす（推移で引き継がない）。
+    # 明細の読み落としがあり得る画面（解析失敗の行がある、明細が1件も読めない等）は空にする
+    covers: tuple[str, ...] = ()
 
     @property
     def records(self) -> list:

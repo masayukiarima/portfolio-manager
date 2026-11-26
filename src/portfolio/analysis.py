@@ -126,13 +126,30 @@ def _latest_per_key(conn: sqlite3.Connection, table: str, key_col: str, upto: st
     ).fetchall()
 
 
+def _complete_pages(conn: sqlite3.Connection, upto: str) -> dict[tuple[str, str], str]:
+    """(証券会社, 範囲) → upto 以前で、その範囲を全件載せた画面（raw_imports.covers）を最後に取り込んだ日。"""
+    out: dict[tuple[str, str], str] = {}
+    for r in conn.execute("SELECT broker, snapshot_date d, covers FROM raw_imports "
+                          "WHERE covers != '' AND snapshot_date <= ?", (upto,)):
+        for c in r["covers"].split(","):
+            out[(r["broker"], c)] = max(out.get((r["broker"], c), ""), r["d"])
+    return out
+
+
 def _latest_holdings(conn: sqlite3.Connection, upto: str) -> list:
-    """upto 時点の保有。保有0件の画面を取り込んだ日より古い行は、その後全部売った保有なので外す。"""
-    emptied = {r["broker"]: r["d"] for r in conn.execute(
-        "SELECT broker, MAX(snapshot_date) d FROM raw_imports "
-        "WHERE kind LIKE '%no-holdings%' AND snapshot_date <= ? GROUP BY broker", (upto,))}
+    """upto 時点の保有。その資産クラスを全件載せた画面をより新しい日に取り込んでいれば、そこに載っていない
+    古い行は、その間に全部売った保有なので外す（前回値として引き継がない）。"""
+    seen = _complete_pages(conn, upto)
     return [r for r in _latest_per_key(conn, "holdings", "broker, asset_class", upto)
-            if r["snapshot_date"] > emptied.get(r["broker"], "")]
+            if r["snapshot_date"] >= max(seen.get((r["broker"], "holdings"), ""),
+                                         seen.get((r["broker"], f"holdings:{r['asset_class']}"), ""))]
+
+
+def _latest_funds(conn: sqlite3.Connection, upto: str) -> list:
+    """upto 時点の投信。投信を全件載せた画面をより新しい日に取り込んでいれば、古い行は全部解約した後なので外す。"""
+    seen = _complete_pages(conn, upto)
+    return [r for r in _latest_per_key(conn, "funds", "broker", upto)
+            if r["snapshot_date"] >= seen.get((r["broker"], "funds"), "")]
 
 
 def _cost_jpy(row) -> float | None:
@@ -201,7 +218,7 @@ def snapshot_at(conn: sqlite3.Connection, upto: str, overrides: dict[str, str]) 
     return _build_snapshot(
         upto,
         _latest_holdings(conn, upto),
-        _latest_per_key(conn, "funds", "broker", upto),
+        _latest_funds(conn, upto),
         _latest_per_key(conn, "balances", "broker", upto),
         _latest_per_key(conn, "manual_assets", "name", upto),
         overrides,
@@ -229,7 +246,7 @@ def analyze(conn: sqlite3.Connection) -> Analysis:
         raise ValueError("データがありません。先に portfolio import を実行してください")
     as_of = dates[-1]
     hold = _latest_holdings(conn, as_of)
-    funds = _latest_per_key(conn, "funds", "broker", as_of)
+    funds = _latest_funds(conn, as_of)
     bals_all = _latest_per_key(conn, "balances", "broker", as_of)
     bals = [r for r in bals_all if r["is_cash"] and not r["is_total"]]
     manual = _latest_per_key(conn, "manual_assets", "name", as_of)

@@ -59,7 +59,10 @@ def parse(html: str) -> ParseResult:
 
     if not holdings and not funds:
         warnings.append("SBI保有証券: 明細行が見つかりませんでした")
-    return ParseResult("sbi", None, holdings=holdings, warnings=warnings, kind="holdings", funds=funds)
+    # 国内株式（特定・NISA）と投資信託を全部載せる。国内株式だけ全部売った日は株式の表が出ず、投信だけになる
+    covers = () if warnings else ("holdings:国内株式", "funds")
+    return ParseResult("sbi", None, holdings=holdings, warnings=warnings, kind="holdings", funds=funds,
+                       covers=covers)
 
 
 def _account_of(table: Tag) -> str:

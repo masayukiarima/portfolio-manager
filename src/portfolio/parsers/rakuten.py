@@ -15,6 +15,7 @@ from portfolio.parsers._num import currency_of, to_float
 
 _TIME_RE = re.compile(r"(\d{2})/(\d{2}) \d{2}:\d{2}")
 _YEAR_RE = re.compile(r"(\d{4})年(\d{1,2})月(\d{1,2})日")
+_ALL_TAB = "保有商品一覧-すべて"   # ページタイトル。保存したタブが「すべて」であることの目印
 
 
 def matches(html: str) -> bool:
@@ -28,7 +29,7 @@ def parse(html: str, year_hint: int | None = None) -> ParseResult:
     holdings: list[Holding] = []
 
     container = soup.find(id="table_possess_data") or soup
-    rows = 0
+    rows = failed = 0
     for table in container.find_all("table", class_="tbl-bold-border"):
         for tr in table.find_all("tr"):
             tds = tr.find_all("td", recursive=False)
@@ -39,18 +40,20 @@ def parse(html: str, year_hint: int | None = None) -> ParseResult:
                 h = _parse_row(tds)
             except Exception as e:  # noqa: BLE001
                 warnings.append(f"楽天: 解析失敗 {[t.get_text(strip=True) for t in tds[:3]]} ({e})")
+                failed += 1
                 continue
             h.snapshot_date = snapshot_date or date.today()
             holdings.append(h)
 
     balances = parse_balances(soup, snapshot_date or date.today())
     # 全部売ると明細が出なくなる。残高の「保有商品の評価額合計」が 0 円なら読み落としではなく保有なし
-    no_holdings = rows == 0 and any(
-        b.category == "保有商品合計" and b.market_value_jpy == 0 for b in balances)
-    if rows == 0 and not no_holdings:
+    nothing_held = any(b.category == "保有商品合計" and b.market_value_jpy == 0 for b in balances)
+    if rows == 0 and not nothing_held:
         warnings.append("楽天: 明細行が1件も見つかりませんでした")
+    # 「すべて」タブは全資産クラスを載せる。資産クラス別のタブで保存した画面は範囲を言えない
+    complete = _ALL_TAB in html and failed == 0 and (rows > 0 or nothing_held)
     return ParseResult("rakuten", snapshot_date, holdings, warnings, balances=balances,
-                       no_holdings=no_holdings)
+                       covers=("holdings",) if complete else ())
 
 
 # 画面表記 → (正規化区分, 現金同等物か, 合計行か)
