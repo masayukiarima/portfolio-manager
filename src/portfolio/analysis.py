@@ -21,6 +21,15 @@ _CASH_HOLDING_CLASSES = {"現金", "外貨建MMF"}
 _BALANCE_CLASSES = {"米国株式": "米国株式", "外国株式": "米国株式", "国内株式": "国内株式",
                     "投資信託": "投資信託"}
 _USD_CASH_CATEGORIES = {"預り金(USD)", "預り金(外貨)", "外貨建MMF"}
+# 突合に使う残高サマリの区分（商品の評価額）。預り金・銀行残高は証券会社ごとに合計への含め方が違うので比べない
+_PRODUCT_CATEGORIES = {"国内株式", "米国株式", "中国株式", "アセアン株式", "投資信託", "外貨建MMF",
+                       "国内債券", "外国債券", "金・プラチナ"}
+_HOLDING_CATEGORY = {"外国株式": "米国株式"}   # holdings.asset_class → 残高サマリの区分
+# 突合のずれの許容: 区分ごとに「大きい方 × 率」と RECONCILE_FLOOR の大きい方。
+# SBI の My資産は夜でも投資信託を前日の基準価額で出す（11/06 は前日の保有ファンドと1円単位で一致）ので、
+# 投資信託は1日の基準価額の動きを吸収できる幅にする。株式は同じ日付なら 0.1% 未満でそろう
+RECONCILE_RATE = {"": 0.01, "投資信託": 0.10}
+RECONCILE_FLOOR = 10_000
 
 
 @dataclass
@@ -97,6 +106,45 @@ def modified_dietz(rows: list[Snapshot]) -> tuple[float, float, float | None]:
     gain = rows[-1].total - rows[0].total - total_flow
     den = rows[0].total + (sum(a * (days - (d - d0).days) / days for d, a in moves) if days else 0)
     return gain, total_flow, (gain / den * 100 if den else None)
+
+
+def reconcile(hold, funds, bals) -> list[str]:
+    """証券会社ごとに、明細（保有・投信）から積み上げた評価額と、証券会社の残高サマリの評価額を区分ごとに比べる。
+
+    全部売った銘柄が残る、明細を読み落とす、残高サマリや明細が古いまま、といった見落としを、テストで想定して
+    いなくても結果のずれとして見つけるため。残高サマリの無い証券会社は比べない。ずれた証券会社ごとに1行返す。
+    """
+    out = []
+    for broker in sorted({r["broker"] for r in bals}):
+        theirs: dict[str, float] = {}
+        for r in bals:
+            if r["broker"] == broker and not r["is_total"] and r["category"] in _PRODUCT_CATEGORIES:
+                theirs[r["category"]] = theirs.get(r["category"], 0) + (r["market_value_jpy"] or 0)
+        ours: dict[str, float] = {}
+        dates = set()
+        for r in hold:
+            if r["broker"] == broker and r["asset_class"] != "現金":
+                cat = _HOLDING_CATEGORY.get(r["asset_class"], r["asset_class"])
+                ours[cat] = ours.get(cat, 0) + (r["market_value_jpy"] or 0)
+                dates.add(r["snapshot_date"])
+        for r in funds:
+            if r["broker"] == broker:
+                ours["投資信託"] = ours.get("投資信託", 0) + (r["market_value_jpy"] or 0)
+                dates.add(r["snapshot_date"])
+        off = []
+        for c in (*theirs, *(c for c in ours if c not in theirs)):
+            a, b = ours.get(c, 0), theirs.get(c, 0)
+            rate = RECONCILE_RATE.get(c, RECONCILE_RATE[""])
+            if abs(a - b) > max(rate * max(abs(a), abs(b)), RECONCILE_FLOOR):
+                off.append(f"{c} 明細 {a:,.0f}円 / 残高サマリ {b:,.0f}円（{a - b:+,.0f}円）")
+        if not off:
+            continue
+        bal_date = max(r["snapshot_date"] for r in bals if r["broker"] == broker)
+        stale = sorted(d for d in dates if d != bal_date)
+        when = f"。明細に残高サマリ（{bal_date}）と違う日付の行があります（{', '.join(stale)}）" if stale else ""
+        out.append(f"{broker}: 明細の積み上げが証券会社の残高サマリとずれています: {'、'.join(off)}{when}。"
+                   "全部売った銘柄が残っていないか、明細の読み落としや古い画面が無いか確認してください")
+    return out
 
 
 def classify_symbol(symbol: str, default_class: str, overrides: dict[str, str]) -> str:
@@ -325,6 +373,7 @@ def analyze(conn: sqlite3.Connection) -> Analysis:
                    for r in manual if r["amount_jpy"]]
 
     return Analysis(
+        warnings=reconcile(hold, funds, bals_all),
         as_of=as_of, allocation=allocation, history=history, total=total, unrealized_pnl=unrealized,
         nisa_value=nisa, taxable_pnl=taxable, currency=currency, top_positions=top, cash_items=cash_items,
         stop_covered_value=covered, equity_value=equity_value, flows=flows,

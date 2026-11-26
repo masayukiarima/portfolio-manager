@@ -53,6 +53,8 @@ th{{color:var(--ink2);font-weight:500;font-size:12px}} td:first-child,th:first-c
 svg text{{fill:var(--ink2);font-size:11px}} svg .lab{{fill:var(--ink);font-size:12px;font-weight:600}}
 .tip{{position:fixed;pointer-events:none;background:var(--card);border:1px solid var(--line);border-radius:6px;padding:8px 10px;font-size:12px;box-shadow:0 4px 14px rgba(0,0,0,.12);display:none;z-index:9;white-space:nowrap}}
 .note{{color:var(--ink3);font-size:12px}} ul.note{{padding-left:18px}}
+.warn{{border:1px solid #d97706;border-left-width:4px;border-radius:8px;padding:10px 14px;margin:0 0 16px}}
+.warn p{{margin:4px 0}}
 .tabs{{display:flex;gap:4px;border-bottom:1px solid var(--line);margin:16px 0 20px}}
 .tabs button{{background:none;border:0;border-bottom:2px solid transparent;padding:8px 14px;font:inherit;color:var(--ink2);cursor:pointer}}
 .tabs button[aria-selected=true]{{color:var(--ink);border-bottom-color:var(--ink);font-weight:600}}
@@ -269,6 +271,14 @@ def _history(a: Analysis) -> str:
             f'<details style="margin-top:8px"><summary class="note">表で見る</summary>{table}</details>')
 
 
+def _warnings(a: Analysis) -> str:
+    """突合のずれなど、数字を信じる前に見てほしい警告。無ければ何も出さない。"""
+    if not a.warnings:
+        return ""
+    return '<div class="warn" role="alert"><strong>確認してください</strong>' + "".join(
+        f"<p>{_esc(w)}</p>" for w in a.warnings) + "</div>"
+
+
 def render(a: Analysis) -> str:
     alloc_total = a.total or 1
     us_equity_like = a.allocation.get("米国株式", 0) + a.allocation.get("投資信託", 0)
@@ -296,6 +306,7 @@ def render(a: Analysis) -> str:
     return f"""<!DOCTYPE html><html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Portfolio Report {a.as_of}</title><style>{_css()}</style></head><body><main>
 <h1>ポートフォリオ分析</h1><p class="sub">{a.as_of} 時点のスナップショット（生成: {datetime.now():%Y-%m-%d %H:%M}）。手入力資産・暗号資産は最新の登録値を引き継ぎ。</p>
+{_warnings(a)}
 <div class="tabs" role="tablist"><button role="tab" aria-selected="true" data-tab="analysis">分析</button><button role="tab" aria-selected="false" data-tab="holdings">保有一覧</button><button role="tab" aria-selected="false" data-tab="timeline">時系列</button></div>
 <section id="tab-holdings" hidden>{_holdings_tab(a)}</section>
 <section id="tab-timeline" class="wide" hidden>{_timeline_tab(a)}</section>
