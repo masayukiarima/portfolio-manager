@@ -72,6 +72,103 @@ def test_sbi_orders_parse():
     assert g.order_key != n.order_key
 
 
+# 2026-12 からの注文照会。「期間」の後ろに「時間外取引」の列が入り、見出しは複数の列を1つの枠にまとめている
+_SBI_HEADS = ('<div class="table-head"><div>国内注文日時</div><div>期間</div><div>時間外取引</div></div>'
+              '<div class="table-head">銘柄</div>'
+              '<div class="table-head"><div>取引</div><div>預り</div></div>'
+              '<div class="table-head">数量<br>(未約定数量)</div>'
+              '<div class="table-head"><div>注文単価</div><div>現在値</div></div>'
+              '<div class="table-head">平均<br>約定単価</div><div class="table-head">決済<br>方法</div>'
+              '<div class="table-head">条件詳細</div><div class="table-head"></div>')
+_SBI_ROW = ('<li class="table-row"><div class="table-items-separate">'
+            '<div class="table-item">2026/12/08 18:10</div><div class="table-item">2026/12/11</div>'
+            '<div class="table-item">時間外取引含まない</div></div>'
+            '<div class="table-item"><div><span class="sticker weak">取消済</span></div>'
+            '<div><p><a>アップル</a></p><p><span>AAPL</span>NASDAQ</p></div></div>'
+            '<div class="table-items-separate"><div class="table-item"><span class="sell">現売</span></div>'
+            '<div class="table-item">特定</div></div>'
+            '<div class="table-item"><div><label>5</label>(<label>5</label>)</div></div>'
+            '<div class="table-items-separate"><div class="table-item"><label>210.50</label></div>'
+            '<div class="table-item"><label>208.7700</label></div></div>'
+            '<div class="table-item"><label>-</label></div><div class="table-item">外貨</div>'
+            '<div class="table-item"><p>-</p></div><div class="table-item"><a>詳細</a></div></li>')
+
+
+def _sbi_orders_page(heads: str, *rows: str) -> str:
+    return ('<html><body class="sbisec"><p>日本時間：2026/12/08 21:15:00</p><article class="main-content">'
+            f'<ul class="responsive-table"><li class="table-header">{heads}</li>{"".join(rows)}</ul>'
+            '</article></body></html>')
+
+
+def _assert_aapl_sell(o):
+    assert (o.status, o.symbol, o.name, o.market) == ("取消済", "AAPL", "アップル", "NASDAQ")
+    assert (o.side, o.account_type, o.is_nisa) == ("売", "特定", False)
+    assert (o.ordered_at, o.expires_on) == ("2026-12-08 18:10", "2026-12-11")
+    assert (o.quantity, o.filled_quantity) == (5, 0)
+    assert (o.order_type, o.limit_price, o.trigger_price) == ("指値", 210.5, None)
+    assert (o.current_price, o.avg_fill_price, o.settlement, o.condition) == (208.77, None, "外貨決済", None)
+    assert o.order_key == "2026-12-08 18:10|AAPL|売|5.0|210.50"
+
+
+def test_sbi_orders_parse_with_after_hours_column():
+    """「時間外取引」の列が入っても、銘柄・売買・数量・単価を1列ずれて読まない（位置ではなく見出しで引く）。"""
+    html = _sbi_orders_page(_SBI_HEADS, _SBI_ROW)
+    assert detect(html) == ("sbi", "orders")
+    res = sbi_orders.parse(html)
+    assert res.warnings == [] and res.snapshot_date == date(2026, 12, 8)
+    assert len(res.orders) == 1
+    _assert_aapl_sell(res.orders[0])
+
+
+def test_sbi_orders_parse_ignores_a_column_it_does_not_use():
+    """知らない列がまた増えても、必要な見出しが揃っていれば読めなくしない。"""
+    heads = _SBI_HEADS.replace('<div class="table-head">銘柄</div>',
+                               '<div class="table-head">新しい列</div><div class="table-head">銘柄</div>')
+    row = _SBI_ROW.replace('<div class="table-item"><div><span class="sticker',
+                           '<div class="table-item">何か</div><div class="table-item"><div><span class="sticker')
+    res = sbi_orders.parse(_sbi_orders_page(heads, row))
+    assert res.warnings == [] and len(res.orders) == 1
+    _assert_aapl_sell(res.orders[0])
+
+
+def test_sbi_orders_row_that_does_not_match_the_header_is_reported():
+    """見出しと数の合わない行は黙って捨てず警告する。読めた行は取り込む。"""
+    broken = _SBI_ROW.replace('<div class="table-item">外貨</div>', '')
+    res = sbi_orders.parse(_sbi_orders_page(_SBI_HEADS, _SBI_ROW, broken))
+    assert len(res.orders) == 1
+    assert len(res.warnings) == 1 and "セルの数が見出しと合いません" in res.warnings[0]
+
+
+def test_sbi_orders_unreadable_layout_is_not_imported_as_zero_orders(tmp_path, capsys):
+    """必要な見出しが無い画面は「注文なし（0件）」として通さない。取込はエラーにして何も記録しない。"""
+    import pytest
+
+    from portfolio.cli import main
+
+    html = _sbi_orders_page(_SBI_HEADS.replace("注文単価", "単価"), _SBI_ROW)
+    with pytest.raises(ValueError, match="注文単価"):
+        sbi_orders.parse(html)
+    # 明細が1行も読めないときも同じ（見出しは揃っているが、どの行もセルの数が合わない）
+    with pytest.raises(ValueError, match="1件も読めませんでした"):
+        sbi_orders.parse(_sbi_orders_page(_SBI_HEADS, _SBI_ROW.replace('<div class="table-item">外貨</div>', '')))
+
+    db, page = tmp_path / "t.db", tmp_path / "sbi-orders.html"
+    page.write_text(html, encoding="utf-8")
+    assert main(["import", "--db", str(db), str(page)]) == 1
+    assert "[error]" in capsys.readouterr().err
+    conn = dbmod.connect(db)
+    assert conn.execute("SELECT COUNT(*) FROM raw_imports").fetchone()[0] == 0
+    assert conn.execute("SELECT COUNT(*) FROM orders").fetchone()[0] == 0
+
+    # 注文が本当に0件の画面（見出しごと出ない）は、これまで通り 0 件として取り込む
+    empty = tmp_path / "sbi-orders-empty.html"
+    empty.write_text('<html><body class="sbisec"><p>日本時間：2026/12/08 21:15:00</p>'
+                     '<article class="main-content"><p>指定された条件での注文履歴は見つかりませんでした。</p>'
+                     '</article></body></html>', encoding="utf-8")
+    assert main(["import", "--db", str(db), str(empty)]) == 0
+    assert conn.execute("SELECT kind, row_count FROM raw_imports").fetchall()[0][:] == ("orders", 0)
+
+
 def test_rakuten_orders_parse():
     html = decode_html((FIX / "rakuten_orders.html").read_bytes())
     res = rakuten_orders.parse(html, year_hint=2026)
